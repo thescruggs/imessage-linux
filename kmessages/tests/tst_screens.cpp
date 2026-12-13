@@ -1216,6 +1216,43 @@ private Q_SLOTS:
         QVERIFY(QMetaObject::invokeMethod(m_window, "hidePassiveNotification", Q_ARG(QVariant, QVariant(0))));
     }
 
+    void markAllRead()
+    {
+        // The toolbar action: enabled only with unread chats, one MarkRead
+        // (everything) per unread chat and none for the others.
+        auto *chats = m_controller->chatList();
+        auto *action = m_window->findChild<QObject *>(u"markAllReadAction"_s);
+        QVERIFY(action);
+        for (const QString &chat : {Bob, Team, Dave}) {
+            m_controller->daemon()->markRead(chat);
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(chats->totalUnread(), 0, Timeout);
+        QTRY_VERIFY_WITH_TIMEOUT(!action->property("enabled").toBool(), Timeout);
+
+        m_fake.control(u"InjectMessage"_s, {Team, u"mailto:carol@example.com"_s, u"anyone?"_s});
+        m_fake.control(u"InjectMessage"_s, {Dave, Dave, u"landed"_s});
+        m_fake.control(u"InjectMessage"_s, {Dave, Dave, u"at the gate"_s});
+        QTRY_COMPARE_WITH_TIMEOUT(chats->totalUnread(), 3, Timeout);
+        QTRY_VERIFY_WITH_TIMEOUT(action->property("enabled").toBool(), Timeout);
+        shoot(u"mark-all-read"_s);
+
+        m_fake.control(u"ClearCalls"_s);
+        QVERIFY(QMetaObject::invokeMethod(action, "trigger"));
+        QTRY_COMPARE_WITH_TIMEOUT(chats->totalUnread(), 0, Timeout);
+        const auto calls = m_fake.callsOf(u"MarkRead"_s);
+        QCOMPARE(calls.size(), 2);
+        QStringList marked;
+        for (const QJsonArray &call : calls) {
+            marked.append(call.at(1).toString());
+            QCOMPARE(call.at(2).toString(), QString()); // everything
+        }
+        marked.sort();
+        QStringList expected{Team, Dave};
+        expected.sort();
+        QCOMPARE(marked, expected);
+        QTRY_VERIFY_WITH_TIMEOUT(!action->property("enabled").toBool(), Timeout);
+    }
+
     void connectionProblems()
     {
         // In the tray: the daemon needing the user is notified once per problem.

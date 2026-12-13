@@ -103,6 +103,14 @@ Kirigami.ScrollablePage {
             onTriggered: App.syncAll()
         },
         Kirigami.Action {
+            objectName: "markAllReadAction"
+            icon.name: "mail-mark-read"
+            text: i18nc("toolbar: mark every conversation read", "Mark All as Read")
+            displayHint: Kirigami.DisplayHint.IconOnly
+            enabled: App.chatList.totalUnread > 0
+            onTriggered: App.markAllRead()
+        },
+        Kirigami.Action {
             icon.name: "settings-configure"
             text: i18n("Settings")
             displayHint: Kirigami.DisplayHint.IconOnly

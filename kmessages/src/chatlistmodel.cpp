@@ -385,6 +385,17 @@ int ChatListModel::unreadFor(const QString &chatId) const
     return row < 0 ? 0 : shownUnread(m_entries.at(row).chat);
 }
 
+QStringList ChatListModel::unreadChatIds() const
+{
+    QStringList ids;
+    for (const Entry &e : m_entries) {
+        if (shownUnread(e.chat) > 0) {
+            ids.append(e.chat.id);
+        }
+    }
+    return ids;
+}
+
 int ChatListModel::shownUnread(const Chat &c) const
 {
     return qMax(0, int(c.unreadCount) - m_ownUnread.value(c.id));

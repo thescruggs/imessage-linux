@@ -88,6 +88,8 @@ public:
     /// Unread count as shown: the daemon's, less the user's own messages from
     /// another device that it still counts (setOwnUnread()).
     Q_INVOKABLE int unreadFor(const QString &chatId) const;
+    /// The chats shown as unread (unreadFor() > 0), in list order.
+    QStringList unreadChatIds() const;
     /// `n` of the chat's daemon-unread messages are the user's own (sent from
     /// a "My other addresses" handle) and must not show as unread. Clamped to
     /// the daemon's count whenever that drops.

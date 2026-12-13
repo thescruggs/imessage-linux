@@ -114,6 +114,10 @@ public:
     /// Show the window and navigate to `chatId` (QML handles openChatRequested).
     Q_INVOKABLE void openChat(const QString &chatId);
     Q_INVOKABLE void quit();
+    /// "Mark All as Read": MarkRead for every chat shown as unread (with the
+    /// read receipts that sends, like opening each one) and their
+    /// notifications closed.
+    Q_INVOKABLE void markAllRead();
     /// "Sync": the iCloud contacts (when an account is set) and the pins from
     /// the Mac (when a Mac is set). Each reports its own outcome
     /// (DaemonClient::contactsSyncFinished, MacSync::finished); with neither

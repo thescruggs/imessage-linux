@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+* **kmessages: Mark All as Read.** A toolbar button above the chat list
+  (enabled while anything is unread) marks every unread conversation read
+  at once, as if you had opened each one: read receipts go out for
+  iMessage conversations, none for text messages. Useful for text
+  messages (SMS / RCS) read on the iPhone: unlike iMessages, those are
+  not marked read here by the phone.
+
 ## 0.2.0
 
 * **iCloud contacts, without the Mac.** The daemon now syncs your

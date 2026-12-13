@@ -266,6 +266,17 @@ void AppController::markReadNow()
     }
 }
 
+void AppController::markAllRead()
+{
+    const QStringList ids = m_chatList->unreadChatIds();
+    for (const QString &chatId : ids) {
+        if (auto n = m_notifications.take(chatId)) {
+            n->close();
+        }
+        markChatRead(chatId);
+    }
+}
+
 void AppController::markChatRead(const QString &chatId)
 {
     if (!m_client->hasOtherOwnHandles()) {
