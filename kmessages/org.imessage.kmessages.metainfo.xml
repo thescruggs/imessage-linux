@@ -30,6 +30,11 @@
   </requires>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.1" date="2026-12-12">
+      <description>
+        <p>A "Mark All as Read" button above the conversation list marks every unread conversation read at once. Handy for text messages read on the iPhone, which are not marked read here by the phone.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-11-07">
       <description>
         <p>Contact names and photos now come straight from your iCloud contacts, signed in with an app-specific password in Settings, and stay current without a Mac. Numbers and emails with custom labels resolve too, and the app-specific password can be changed any time.</p>

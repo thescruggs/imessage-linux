@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
 * **kmessages: Mark All as Read.** A toolbar button above the chat list
   (enabled while anything is unread) marks every unread conversation read
