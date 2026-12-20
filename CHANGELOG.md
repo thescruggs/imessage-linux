@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+* **Fixed: "not logged in" after starting without a network.** A daemon
+  started offline (boot without a cable) tried to resume the saved
+  session once, gave up after 90 s, and never tried again: once the
+  network was there it said `connected` but answered every send and read
+  receipt with `not logged in` until it was restarted. The startup resume
+  now keeps trying until it works (or a login / logout / shutdown takes
+  over), and no longer blocks `imsg login` while it waits.
+* **Fixed: shared names and photos asking for `imsg login` for no
+  reason.** When the anisette source or the network did not answer while
+  the iCloud token was renewed, the daemon took that for Apple wanting a
+  fresh sign-in, which stuck until a login. It now checks the real reason
+  first and tries again later (15 min) unless Apple really said no.
+
 ## 0.2.1
 
 * **kmessages: Mark All as Read.** A toolbar button above the chat list

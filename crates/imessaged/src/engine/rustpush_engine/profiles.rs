@@ -18,6 +18,12 @@
 //! same way. Attempts are bounded: `NeedsLogin` stays until a login, other
 //! failures wait [`RETRY_TRANSIENT`] / [`RETRY_OTHER`] before the next try.
 //!
+//! rustpush reports *every* failed PET renewal as `TokenMissing`, whether
+//! Apple wants a code or the anisette source just did not answer (the Mac
+//! asleep, the network not up yet). Before calling that `NeedsLogin`, which
+//! sticks, we sign in once ourselves to see the real reason
+//! ([`Inner::classify_failure`], [`classify_sign_in`]).
+//!
 //! rustpush's CloudKit code `expect`s / `panic!`s on odd server answers
 //! (a deleted record, a missing delegate), so every call runs in its own
 //! task and a panic becomes an error.
@@ -26,7 +32,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
+use zeroize::Zeroizing;
+
 use imessage_common::model::{ProfilesState, ProfilesStatus};
+use icloud_auth::LoginState;
 use rustpush::cloudkit::{CloudKitClient, CloudKitState};
 use rustpush::name_photo_sharing::ProfilesClient;
 use rustpush::{DebugMutex, DebugRwLock, MobileMeDelegateResponse, OSConfig, PersistAccountData, PushError, TokenProvider, TokenProviderState};
@@ -87,6 +96,23 @@ pub(super) fn classify(e: &PushError) -> (ProfilesState, String, Option<Duration
     }
 }
 
+/// What a `TokenMissing` really was, from a sign-in of our own with the
+/// saved credentials (pure; unit tested). `Ok(true)`: signed in;
+/// `Ok(false)`: Apple wants more (a 2FA code). Only Apple saying no is
+/// `NeedsLogin`; an anisette or network failure is tried again later.
+pub(super) fn classify_sign_in(r: &EngineResult<bool>) -> (ProfilesState, String, Option<Duration>) {
+    match r {
+        Ok(true) => (ProfilesState::Unavailable, "the iCloud sign-in failed once; trying again later".into(), Some(RETRY_TRANSIENT)),
+        Ok(false) => (ProfilesState::NeedsLogin, "Apple wants a fresh sign-in for iCloud".into(), None),
+        Err(EngineError::Anisette(m)) => (ProfilesState::Unavailable, super::anisette_detail(m), Some(RETRY_TRANSIENT)),
+        Err(EngineError::Transient(m)) => (ProfilesState::Unavailable, format!("network: {m}"), Some(RETRY_TRANSIENT)),
+        // The reason can quote Apple's answer; do not print it.
+        Err(EngineError::Login(_)) => (ProfilesState::NeedsLogin, "Apple refused the iCloud sign-in".into(), None),
+        Err(EngineError::NotLoggedIn) => (ProfilesState::NeedsLogin, "no saved Apple ID session".into(), None),
+        Err(e) => (ProfilesState::Unavailable, e.to_string(), Some(RETRY_OTHER)),
+    }
+}
+
 /// Text of a task panic.
 fn panic_text(e: tokio::task::JoinError) -> String {
     match e.try_into_panic() {
@@ -122,6 +148,36 @@ impl Inner {
             log::info!("shared profiles: {state:?}{}", detail.as_deref().map(|d| format!(" ({d})")).unwrap_or_default());
         }
         g.status = ProfilesStatus { state, detail };
+    }
+
+    /// [`classify`], except that `TokenMissing` is looked into first: one
+    /// sign-in with the saved credentials tells "Apple wants a code" from
+    /// "the anisette source / the network was not there".
+    async fn classify_failure(self: &Arc<Self>, e: &PushError) -> (ProfilesState, String, Option<Duration>) {
+        if !matches!(e, PushError::TokenMissing) {
+            return classify(e);
+        }
+        classify_sign_in(&self.probe_sign_in().await)
+    }
+
+    /// One GSA sign-in with the saved credentials, never prompting.
+    /// `Ok(true)` = signed in (the fresh tokens are saved), `Ok(false)` =
+    /// Apple wants something from the user.
+    async fn probe_sign_in(self: &Arc<Self>) -> EngineResult<bool> {
+        self.check_not_shutting_down()?;
+        let config = self.os_config()?;
+        let (persisted, push) = {
+            let s = lock(&self.saved);
+            (s.account.as_ref().and_then(|v| plist::from_value::<PersistAccountData>(v).ok()), s.push.clone())
+        };
+        let Some(p) = persisted.filter(|p| !p.username.is_empty() && !p.hashed_password.is_empty()) else {
+            return Err(EngineError::NotLoggedIn);
+        };
+        let username = p.username.clone();
+        let hashed = Zeroizing::new(p.hashed_password.clone());
+        let mut account = self.new_account(&config, &push, Some(p))?;
+        let st = account.login_email_pass(&username, &hashed).await.map_err(super::gsa_err)?;
+        Ok(matches!(st, LoginState::LoggedIn))
     }
 
     /// A fresh login brought new MobileMe tokens (or none): start over.
@@ -224,7 +280,7 @@ impl Inner {
                 Ok(client)
             }
             Ok(Err(e)) => {
-                let (state, detail, retry) = classify(&e);
+                let (state, detail, retry) = self.classify_failure(&e).await;
                 self.set_profiles_status(state, Some(detail.clone()), retry);
                 Err(match state {
                     ProfilesState::Unavailable if retry == Some(RETRY_TRANSIENT) => EngineError::Transient(detail),
@@ -246,13 +302,15 @@ impl Inner {
         let record = match r {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
-                let (state, detail, _) = classify(&e);
+                let (state, detail, retry) = self.classify_failure(&e).await;
                 if state == ProfilesState::NeedsLogin {
                     // The tokens died and could not be renewed silently.
                     self.set_profiles_status(state, Some(detail.clone()), None);
                     return Err(EngineError::Unsupported(detail));
                 }
                 return Err(match &e {
+                    // the token renewal failed for a passing reason
+                    PushError::TokenMissing if retry == Some(RETRY_TRANSIENT) => EngineError::Transient(detail),
                     PushError::AnisetteError(_) | PushError::RequestError(_) | PushError::IoError(_) | PushError::TooManyRequests => {
                         EngineError::Transient(detail)
                     }
@@ -333,5 +391,30 @@ mod tests {
         // never prints the raw response
         let d = classify(&PushError::AuthError(plist::Value::String("SECRET".into()))).1;
         assert!(!d.contains("SECRET"));
+    }
+
+    /// rustpush says `TokenMissing` when the PET renewal failed for any
+    /// reason. The anisette Mac not answering (or no network) right after
+    /// an offline start must not become a sticky "run `imsg login`".
+    #[test]
+    fn token_missing_from_a_passing_failure_is_not_needs_login() {
+        let ani = super::super::gsa_err(icloud_auth::Error::ErrorGettingAnisette(omnisette::AnisetteError::from(anyhow::anyhow!(
+            "anisette command failed: no answer within 30 s"
+        ))));
+        let (s, detail, retry) = classify_sign_in(&Err(ani));
+        assert_eq!((s, retry), (ProfilesState::Unavailable, Some(RETRY_TRANSIENT)));
+        assert_eq!(detail, "anisette source unreachable: no answer within 30 s");
+        let (s, _, retry) = classify_sign_in(&Err(EngineError::Transient("dns".into())));
+        assert_eq!((s, retry), (ProfilesState::Unavailable, Some(RETRY_TRANSIENT)));
+        // the sign-in works after all: try CloudKit again later
+        let (s, _, retry) = classify_sign_in(&Ok(true));
+        assert_eq!((s, retry), (ProfilesState::Unavailable, Some(RETRY_TRANSIENT)));
+        // Apple really wants the user
+        assert_eq!(classify_sign_in(&Ok(false)), (ProfilesState::NeedsLogin, "Apple wants a fresh sign-in for iCloud".into(), None));
+        let (s, detail, retry) = classify_sign_in(&Err(EngineError::Login("SECRET".into())));
+        assert_eq!((s, retry), (ProfilesState::NeedsLogin, None));
+        assert!(!detail.contains("SECRET"));
+        assert_eq!(classify_sign_in(&Err(EngineError::NotLoggedIn)).0, ProfilesState::NeedsLogin);
+        assert_eq!(classify_sign_in(&Err(EngineError::Protocol("odd".into()))).2, Some(RETRY_OTHER));
     }
 }

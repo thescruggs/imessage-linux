@@ -236,6 +236,16 @@ fn relogin_cycle_delay(cycle: u32) -> Option<Duration> {
 }
 
 /// One silent re-login attempt for [`Inner::silent_relogin_with`].
+/// One startup resume attempt ([`Inner::resume_at_startup_with`]).
+type ResumeAttempt = for<'a> fn(&'a Arc<Inner>) -> Pin<Box<dyn Future<Output = EngineResult<()>> + Send + 'a>>;
+
+/// Whether the startup resume is worth another try after `e` (pure; unit
+/// tested): everything but "there is nothing to resume". No network yet,
+/// the anisette source asleep, an odd APNs answer: all of these pass.
+fn resume_should_retry(e: &EngineError) -> bool {
+    !matches!(e, EngineError::NotLoggedIn | EngineError::NoHardwareConfig | EngineError::Login(_))
+}
+
 type ReloginAttempt = for<'a> fn(&'a Arc<Inner>, u64) -> Pin<Box<dyn Future<Output = EngineResult<LoginOutcome>> + Send + 'a>>;
 
 /// Receive-path de-duplication window, shared by every receive loop of the
@@ -705,10 +715,7 @@ impl RustpushEngine {
         if resume {
             let i = inner.clone();
             let t = tokio::spawn(async move {
-                if let Err(e) = i.resume().await {
-                    log::error!("resume failed: {e}");
-                    i.emit(EngineEvent::Error(format!("resume failed: {e}")));
-                }
+                i.resume_at_startup().await;
             });
             lock(&inner.tasks).push(t);
             inner.spawn_profiles_warmup();
@@ -979,7 +986,75 @@ impl Inner {
         }
     }
 
-    /// Startup with saved users: connect and start the client.
+    /// Startup with saved users: [`Self::resume`], tried until it works.
+    ///
+    /// The daemon may start long before the network does (boot without a
+    /// cable, a laptop opened on a train). APNs reconnects by itself, but
+    /// the IMClient is only built by `resume`; giving up after one try left
+    /// a daemon that said "connected" and answered every send with "not
+    /// logged in". So: keep trying until the client exists, an interactive
+    /// login / logout takes over, or shutdown.
+    async fn resume_at_startup(self: &Arc<Self>) {
+        self.resume_at_startup_with(|i| Box::pin(i.resume_when_connected())).await
+    }
+
+    /// [`Self::resume_at_startup`] with the single attempt injectable (tests).
+    async fn resume_at_startup_with(self: &Arc<Self>, attempt: ResumeAttempt) {
+        let epoch = self.login_epoch.load(Ordering::SeqCst);
+        let mut backoff = Backoff::standard();
+        let mut failures = 0u32;
+        loop {
+            if self.is_shutting_down() || self.login_epoch.load(Ordering::SeqCst) != epoch || self.client().is_ok() {
+                return;
+            }
+            let e = match attempt(self).await {
+                Ok(()) => {
+                    if failures > 0 {
+                        log::info!("resumed after {failures} failed attempt(s)");
+                    }
+                    return;
+                }
+                Err(e) => e,
+            };
+            if self.is_shutting_down() {
+                return;
+            }
+            failures += 1;
+            if !resume_should_retry(&e) {
+                log::error!("resume failed: {e}");
+                self.emit(EngineEvent::Error(format!("resume failed: {e}")));
+                return;
+            }
+            let wait = backoff.next_delay();
+            if failures == 1 {
+                // Tell the clients once; the connection state says the rest.
+                log::warn!("resume failed: {e}; trying again until it works");
+                self.emit(EngineEvent::Error(format!("resume failed (will retry): {e}")));
+            } else {
+                log::debug!("resume attempt {failures} failed: {e}; next in {}s", wait.as_secs());
+            }
+            if !self.sleep_unless_shutdown(wait).await {
+                return;
+            }
+        }
+    }
+
+    /// One startup attempt: wait for APNs *without* holding `flow` (so an
+    /// interactive login is not locked out while there is no network), then
+    /// [`Self::resume`].
+    async fn resume_when_connected(self: &Arc<Self>) -> EngineResult<()> {
+        let aps = {
+            let _flow = self.flow.lock().await;
+            self.ensure_aps().await?
+        };
+        self.wait_aps_ready(&aps, APS_READY_TIMEOUT).await?;
+        if self.client().is_ok() {
+            return Ok(()); // `imsg register` or a login got there first
+        }
+        self.resume().await
+    }
+
+    /// Saved users: connect and start the client (one try).
     async fn resume(self: &Arc<Self>) -> EngineResult<()> {
         let _flow = self.flow.lock().await;
         let aps = self.ensure_aps().await?;
@@ -2359,6 +2434,84 @@ mod tests {
         // Restart with the wrong key refuses rather than clobbering.
         let cfg = DaemonConfig::new(dir.path().to_path_buf());
         assert!(matches!(RustpushEngine::start(cfg, StateKey::from_bytes([2; 32])).await, Err(EngineError::StateKeyMismatch(_))));
+    }
+
+    /// Started with no network: the startup resume fails ("APNs not
+    /// connected after 90s") again and again, and must keep going until the
+    /// network is there, however long that takes. It used to give up after
+    /// the first failure, leaving "connected" + "not logged in".
+    #[tokio::test(start_paused = true)]
+    async fn startup_resume_retries_until_the_network_is_there() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        fn attempt(_: &Arc<Inner>) -> Pin<Box<dyn Future<Output = EngineResult<()>> + Send + '_>> {
+            Box::pin(async {
+                // offline for the first 20 tries (each waits 90 s for APNs)
+                if CALLS.fetch_add(1, Ordering::SeqCst) < 20 {
+                    tokio::time::sleep(APS_READY_TIMEOUT).await;
+                    return Err(EngineError::Transient("APNs not connected after 90s".into()));
+                }
+                Ok(())
+            })
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig::new(dir.path().to_path_buf());
+        let e = RustpushEngine::start(cfg, StateKey::from_bytes([6; 32])).await.unwrap();
+        let mut events = e.inner.events.subscribe();
+        let started = tokio::time::Instant::now();
+        e.inner.resume_at_startup_with(attempt).await;
+        assert_eq!(CALLS.load(Ordering::SeqCst), 21, "kept trying until it worked");
+        assert!(started.elapsed() > 20 * APS_READY_TIMEOUT, "well past the first 90 s");
+        // the clients hear about it once, not 20 times
+        let mut errors = 0;
+        while let Ok(ev) = events.try_recv() {
+            errors += usize::from(matches!(ev, EngineEvent::Error(m) if m.contains("resume failed")));
+        }
+        assert_eq!(errors, 1);
+        e.shutdown().await;
+    }
+
+    /// The startup resume stops when there is nothing to resume, when an
+    /// interactive login / logout takes over, and at shutdown.
+    #[tokio::test(start_paused = true)]
+    async fn startup_resume_stops_when_pointless() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        fn not_logged_in(_: &Arc<Inner>) -> Pin<Box<dyn Future<Output = EngineResult<()>> + Send + '_>> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(EngineError::NotLoggedIn) })
+        }
+        static OFFLINE_CALLS: AtomicU64 = AtomicU64::new(0);
+        fn offline_then_login(i: &Arc<Inner>) -> Pin<Box<dyn Future<Output = EngineResult<()>> + Send + '_>> {
+            // the third failure coincides with an interactive login
+            if OFFLINE_CALLS.fetch_add(1, Ordering::SeqCst) == 2 {
+                i.login_epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async { Err(EngineError::Transient("dns".into())) })
+        }
+        fn offline(_: &Arc<Inner>) -> Pin<Box<dyn Future<Output = EngineResult<()>> + Send + '_>> {
+            Box::pin(async { Err(EngineError::Transient("dns".into())) })
+        }
+        assert!(resume_should_retry(&EngineError::Transient("dns".into())));
+        assert!(resume_should_retry(&EngineError::Anisette("anisette command failed: no answer within 30 s".into())));
+        assert!(resume_should_retry(&EngineError::Protocol("APNs connected without a push token".into())));
+        for e in [EngineError::NotLoggedIn, EngineError::NoHardwareConfig, EngineError::Login("no".into())] {
+            assert!(!resume_should_retry(&e), "{e}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig::new(dir.path().to_path_buf());
+        let e = RustpushEngine::start(cfg, StateKey::from_bytes([7; 32])).await.unwrap();
+        e.inner.resume_at_startup_with(not_logged_in).await;
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        e.inner.resume_at_startup_with(offline_then_login).await;
+        assert_eq!(OFFLINE_CALLS.load(Ordering::SeqCst), 3);
+
+        // shutdown ends a loop that would otherwise run forever
+        let i = e.inner.clone();
+        let looping = tokio::spawn(async move { i.resume_at_startup_with(offline).await });
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(!looping.is_finished());
+        e.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(5), looping).await.expect("stops at shutdown").unwrap();
     }
 
     /// An interactive login that succeeds while the silent re-login loop
