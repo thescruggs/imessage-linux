@@ -88,6 +88,11 @@ struct Args {
     #[arg(long, env = "IMESSAGED_LINK_CONTACTS")]
     link_contacts: Option<bool>,
 
+    /// Fetch the names and photos contacts share in Messages from iCloud
+    /// (default true). false: names and photos come from contact cards only.
+    #[arg(long, env = "IMESSAGED_SHARED_PROFILES")]
+    shared_profiles: Option<bool>,
+
     /// The vCard folder --link-contacts reads and the iCloud contacts sync
     /// writes (default ~/.local/share/kpeoplevcard).
     #[arg(long, env = "IMESSAGED_CONTACTS_DIR")]
@@ -140,6 +145,7 @@ async fn run(args: Args, state_dir: PathBuf) -> anyhow::Result<()> {
             link_contacts: args.link_contacts,
             contacts_dir: args.contacts_dir,
             contacts_sync_minutes: args.contacts_sync_minutes,
+            shared_profiles: args.shared_profiles,
         },
     )?;
 

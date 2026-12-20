@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+* **`shared_profiles = false`: names and photos from contact cards
+  only.** A new daemon option (`config.toml`, `--shared-profiles`,
+  `IMESSAGED_SHARED_PROFILES`; default `true`) turns off fetching the
+  names and photos contacts share in Messages from iCloud (CloudKit).
+  With it off the daemon never renews the iCloud session for that, so it
+  does not need the anisette source in normal running; the iPhone puts
+  shared names and photos on the contact cards and the iCloud contacts
+  sync (CardDAV) brings those. Shares are still recorded, so turning it
+  back on fetches them; names and photos fetched earlier stay.
 * **Fixed: "not logged in" after starting without a network.** A daemon
   started offline (boot without a cable) tried to resume the saved
   session once, gave up after 90 s, and never tried again: once the

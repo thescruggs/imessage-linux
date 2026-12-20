@@ -2514,6 +2514,22 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), looping).await.expect("stops at shutdown").unwrap();
     }
 
+    /// `shared_profiles = false`: CloudKit (and so the anisette source) is
+    /// never asked; the status says why and a fetch fails at once.
+    #[tokio::test]
+    async fn shared_profiles_can_be_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DaemonConfig::new(dir.path().to_path_buf());
+        cfg.shared_profiles = false;
+        let e = RustpushEngine::start(cfg, StateKey::from_bytes([8; 32])).await.unwrap();
+        let st = e.profiles_status().await;
+        assert_eq!(st.state, imessage_common::model::ProfilesState::Unavailable);
+        assert!(st.detail.as_deref().is_some_and(|d| d.contains("shared_profiles = false")), "{st:?}");
+        let r = e.inner.profiles_client().await.map(|_| ());
+        assert!(matches!(&r, Err(EngineError::Unsupported(m)) if m.contains("turned off")), "{r:?}");
+        e.shutdown().await;
+    }
+
     /// An interactive login that succeeds while the silent re-login loop
     /// sleeps after a failure supersedes it, and the loop must leave the
     /// interactive login's `ids = Ready` alone (not "registering" forever).

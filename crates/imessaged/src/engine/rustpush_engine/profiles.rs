@@ -54,6 +54,9 @@ const WARMUP_WAIT: Duration = Duration::from_secs(10 * 60);
 
 pub(super) type Profiles = ProfilesClient<Provider>;
 
+/// Status detail while `shared_profiles = false`.
+pub(super) const TURNED_OFF: &str = "turned off (shared_profiles = false); names and photos come from contact cards";
+
 /// In-memory CloudKit state of the engine.
 #[derive(Default)]
 pub(super) struct ProfilesSlot {
@@ -127,6 +130,9 @@ fn panic_text(e: tokio::task::JoinError) -> String {
 
 impl Inner {
     pub(super) fn profiles_status_now(&self) -> ProfilesStatus {
+        if !self.cfg.shared_profiles {
+            return ProfilesStatus { state: ProfilesState::Unavailable, detail: Some(TURNED_OFF.into()) };
+        }
         lock(&self.profiles).status.clone()
     }
 
@@ -197,6 +203,9 @@ impl Inner {
     /// The CloudKit profiles client, building it (and checking it works)
     /// on first use. Never prompts; see the module docs for the retry rules.
     pub(super) async fn profiles_client(self: &Arc<Self>) -> EngineResult<Arc<Profiles>> {
+        if !self.cfg.shared_profiles {
+            return Err(EngineError::Unsupported(format!("shared profiles are {TURNED_OFF}")));
+        }
         let _guard = self.profiles_init.lock().await;
         {
             let g = lock(&self.profiles);
@@ -335,6 +344,10 @@ impl Inner {
     /// per daemon start; skipped when the connection (and so the anisette
     /// source) never comes up.
     pub(super) fn spawn_profiles_warmup(self: &Arc<Self>) {
+        if !self.cfg.shared_profiles {
+            log::info!("shared profiles: {TURNED_OFF}");
+            return;
+        }
         if lock(&self.saved).account.is_none() {
             return;
         }

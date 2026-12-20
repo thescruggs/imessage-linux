@@ -36,6 +36,9 @@
 //!                     # it, the iCloud contacts sync writes it; this is the default
 //! contacts_sync_minutes = 60                       # sync iCloud contacts this often once an
 //!                     # account is set (`imsg contacts login`); 0 = only on request
+//! shared_profiles   = true                         # fetch the names and photos contacts share
+//!                     # in Messages from iCloud (needs the anisette source now
+//!                     # and then); false = contact cards only
 //! ```
 //!
 //! **Logging and privacy.** The default filter ([`DEFAULT_LOG_LEVEL`]) keeps
@@ -181,6 +184,7 @@ pub struct FileConfig {
     pub link_contacts: Option<bool>,
     pub contacts_dir: Option<String>,
     pub contacts_sync_minutes: Option<u32>,
+    pub shared_profiles: Option<bool>,
 }
 
 impl FileConfig {
@@ -216,6 +220,7 @@ pub struct Overrides {
     pub link_contacts: Option<bool>,
     pub contacts_dir: Option<String>,
     pub contacts_sync_minutes: Option<u32>,
+    pub shared_profiles: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +268,12 @@ pub struct DaemonConfig {
     /// Sync iCloud contacts this often (minutes) once an account is set;
     /// 0 = only on request (`SyncContacts`).
     pub contacts_sync_minutes: u32,
+    /// Fetch the names and photos contacts share in Messages ("Share Name
+    /// and Photo") from iCloud (CloudKit). That needs the Apple ID session
+    /// renewed now and then, and so the anisette source. `false`: never
+    /// ask; names and photos then come from the contact cards alone (the
+    /// iPhone puts shared ones there, the iCloud contacts sync brings them).
+    pub shared_profiles: bool,
 }
 
 impl DaemonConfig {
@@ -283,6 +294,7 @@ impl DaemonConfig {
             link_contacts: true,
             contacts_dir: imessage_common::paths::kpeople_vcard_dir(),
             contacts_sync_minutes: DEFAULT_CONTACTS_SYNC_MINUTES,
+            shared_profiles: true,
         }
     }
 
@@ -345,6 +357,9 @@ impl DaemonConfig {
         }
         if let Some(v) = over.contacts_sync_minutes.or(file.contacts_sync_minutes) {
             c.contacts_sync_minutes = v;
+        }
+        if let Some(v) = over.shared_profiles.or(file.shared_profiles) {
+            c.shared_profiles = v;
         }
         c
     }
@@ -475,8 +490,11 @@ mod tests {
             link_contacts: None,
             contacts_dir: None,
             contacts_sync_minutes: None,
+            shared_profiles: Some(false),
         };
+        assert!(c.shared_profiles, "on unless turned off");
         let c = DaemonConfig::resolve("/s".into(), f, o);
+        assert!(!c.shared_profiles);
         assert_eq!(c.anisette_url, "http://localhost:6969");
         assert_eq!(c.key_provider, KeyProviderKind::SecretService);
         assert_eq!(c.log_level, "debug");
